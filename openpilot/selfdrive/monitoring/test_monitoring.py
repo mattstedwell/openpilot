@@ -1,9 +1,11 @@
 from math import radians
+from pathlib import Path
 from unittest.mock import patch
 
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_DMON
+from openpilot.selfdrive.monitoring import policy as dm_policy
 from openpilot.selfdrive.monitoring.policy import AlwaysOnSleepFilter, DriverMonitoring, DRIVER_MONITOR_SETTINGS
 
 EventName = log.OnroadEvent.EventName
@@ -52,6 +54,16 @@ always_true = [True] * int(TEST_TIMESPAN / DT_DMON)
 always_false = [False] * int(TEST_TIMESPAN / DT_DMON)
 
 class TestMonitoring(OpenpilotTestCase):
+  # Official policy-math tests: temporarily restore enforcement so this file
+  # still covers upstream behavior. This build's default is the permanent
+  # override, covered by TestPermanentDmDisable.
+  def setup_method(self):
+    self._prev_enforcement_disabled = dm_policy.DM_ENFORCEMENT_DISABLED
+    dm_policy.DM_ENFORCEMENT_DISABLED = False
+
+  def teardown_method(self):
+    dm_policy.DM_ENFORCEMENT_DISABLED = self._prev_enforcement_disabled
+
   def _run_seq(self, msgs, interaction, engaged, lowspeed):
     DM = DriverMonitoring()
     alert_lvls = []
@@ -371,3 +383,142 @@ class TestMonitoring(OpenpilotTestCase):
     with patch.object(AlwaysOnSleepFilter, 'update'):
       normal_levels, _ = self._run_seq([sleep] * 380 + [msg_ATTENTIVE] * 40, always_false, [True] * 419 + [False], always_false)
     assert levels == normal_levels
+
+
+PROCESS_CONFIG = Path(__file__).resolve().parents[2] / "system/manager/process_config.py"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _assert_attentive_packet(dat, expect_valid=None, always_on=None):
+  dm = dat.driverMonitoringState
+  assert dm.lockout is False
+  assert dm.lockoutCount == 0
+  assert dm.lockoutMinutesRemaining == 0
+  assert dm.lockoutUntilRestart is False
+  assert dm.alert3Count == 0
+  assert dm.sleepAlert1Count == 0
+  assert dm.noResponseCount == 0
+  assert dm.noResponseForceDecel is False
+  assert dm.alwaysOnLockout is False
+  assert dm.alertLevel == log.DriverMonitoringState.AlertLevel.none
+  assert dm.visionPolicyState.awarenessPercent == 100
+  assert dm.visionPolicyState.awarenessStep == 0.
+  assert dm.visionPolicyState.isDistracted is False
+  assert dm.visionPolicyState.distractedTypes.pose is False
+  assert dm.visionPolicyState.distractedTypes.eye is False
+  assert dm.visionPolicyState.distractedTypes.phone is False
+  assert dm.visionPolicyState.distractedTypes.sleep is False
+  assert dm.visionPolicyState.uncertainOffroadAlertPercent == 0
+  assert dm.visionPolicyState.alwaysOnSleep.warning is False
+  assert dm.wheeltouchPolicyState.awarenessPercent == 100
+  assert dm.wheeltouchPolicyState.awarenessStep == 0.
+  if expect_valid is not None:
+    assert dat.valid is expect_valid
+  if always_on is not None:
+    assert dm.alwaysOn is always_on
+
+
+class TestPermanentDmDisable(OpenpilotTestCase):
+  def setup_method(self):
+    self._prev_enforcement_disabled = dm_policy.DM_ENFORCEMENT_DISABLED
+    dm_policy.DM_ENFORCEMENT_DISABLED = True
+
+  def teardown_method(self):
+    dm_policy.DM_ENFORCEMENT_DISABLED = self._prev_enforcement_disabled
+
+  def test_default_is_disabled_and_no_toggle(self):
+    assert self._prev_enforcement_disabled is True
+    for rel in ("openpilot/common/params_keys.h",
+                "openpilot/selfdrive/ui/layouts/settings/toggles.py",
+                "openpilot/selfdrive/ui/mici/layouts/settings/toggles.py",
+                "openpilot/selfdrive/monitoring/dmonitoringd.py",
+                "openpilot/selfdrive/monitoring/policy.py"):
+      path = REPO_ROOT / rel
+      if path.exists():
+        assert "DisableDM" not in path.read_text(), path
+
+  def test_unconditional_attentive_schema_when_distracted(self):
+    DM = DriverMonitoring()
+    for _ in range(int(TEST_TIMESPAN / DT_DMON)):
+      DM._update_states(msg_DISTRACTED, [0, 0, 0], 0, True, False)
+      DM._update_events(False, True, False, 0)
+    assert DM.alert_level == log.DriverMonitoringState.AlertLevel.none
+    assert DM.awareness == 1.
+    assert DM.lockout_active is False
+    assert DM.no_response_cnt == 0
+    dat = DM.get_state_packet(valid=True)
+    _assert_attentive_packet(dat, expect_valid=True)
+    # observation fields stay real; do not fabricate a face
+    assert dat.driverMonitoringState.visionPolicyState.faceDetected is True
+
+  def test_invisible_driver_held_attentive(self):
+    DM = DriverMonitoring()
+    for _ in range(int(TEST_TIMESPAN / DT_DMON)):
+      DM._update_states(msg_NO_FACE_DETECTED, [0, 0, 0], 0, True, False)
+      DM._update_events(False, True, False, 0)
+    dat = DM.get_state_packet(valid=True)
+    _assert_attentive_packet(dat, expect_valid=True)
+    assert dat.driverMonitoringState.visionPolicyState.faceDetected is False
+    assert DM.lockout_active is False
+    assert DM.alert_level == log.DriverMonitoringState.AlertLevel.none
+
+  def test_sleep_alerts_and_sleep_lockout_held_attentive(self):
+    sleep = make_msg(True)
+    sleep.leftDriverData.sleepProb = .9
+    # always-on sleep warnings (disengaged) and repeated L1 sleep entries (engaged)
+    for engaged in (False, True):
+      DM = DriverMonitoring()
+      warnings = 0
+      for _ in range(20):
+        for _ in range(200):
+          DM._update_states(sleep, [0, 0, 0], 30, engaged, False)
+          DM._update_events(False, engaged, False, False)
+          warnings += DM.always_on_sleep_filter.warning
+        for _ in range(400):
+          DM._update_states(msg_ATTENTIVE, [0, 0, 0], 30, engaged, False)
+          DM._update_events(False, engaged, False, False)
+          warnings += DM.always_on_sleep_filter.warning
+      assert warnings == 0
+      assert DM.sleep_alert_1_cnt == 0
+      assert DM.lockout_active is False
+      _assert_attentive_packet(DM.get_state_packet(valid=True), expect_valid=True)
+
+  def test_persisted_lockout_not_published(self):
+    DM = DriverMonitoring()
+    DM.lockout_active = True
+    DM.sleep_alert_1_cnt = DM.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT
+    _assert_attentive_packet(DM.get_state_packet(valid=True), expect_valid=True)
+
+  def test_packet_valid_flag_follows_input_health(self):
+    DM = DriverMonitoring()
+    DM._update_states(msg_DISTRACTED, [0, 0, 0], 0, True, False)
+    DM._update_events(False, True, False, 0)
+    assert DM.get_state_packet(valid=True).valid is True
+    dat = DM.get_state_packet(valid=False)
+    assert dat.valid is False
+    _assert_attentive_packet(dat, expect_valid=False)
+
+  def test_always_on_does_not_create_lockout(self):
+    # AlwaysOnDM remains an official setting, but this build still holds enforcement attentive.
+    DM = DriverMonitoring(always_on=True)
+    for _ in range(int(TEST_TIMESPAN / DT_DMON)):
+      DM._update_states(msg_NO_FACE_DETECTED, [0, 0, 0], 0, False, False)
+      DM._update_events(False, False, False, 0)
+    dat = DM.get_state_packet(valid=True)
+    _assert_attentive_packet(dat, expect_valid=True, always_on=True)
+    assert DM.alert_level == log.DriverMonitoringState.AlertLevel.none
+    assert DM.lockout_active is False
+
+  def test_process_config_unchanged(self):
+    text = PROCESS_CONFIG.read_text()
+    assert 'PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),' in text
+    assert 'PythonProcess("dmonitoringd", "openpilot.selfdrive.monitoring.dmonitoringd", driverview, enabled=(WEBCAM or not PC)),' in text
+    assert "DisableDM" not in text
+    src = Path(__file__).resolve().with_name("dmonitoringd.py").read_text()
+    assert "poll='driverStateV2'" in src
+    assert "if not sm.updated['driverStateV2']:" in src
+    assert "valid = sm.all_checks()" in src
+    assert "get_state_packet(valid=valid)" in src
+    assert "Ratekeeper" not in src
+    assert "valid=True" not in src.replace("sm.valid['driverStateV2']", "")
+    assert "DisableDM" not in src
